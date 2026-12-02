@@ -1,0 +1,15 @@
+{
+  // Telegram-бот Балапан на webhook
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "my-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  // Хранилище на каждый чат: возраст малыша, прогресс, квиз и будильник таймера.
+  // Создаётся автоматически при публикации, ничего настраивать вручную не нужно.
+  "durable_objects": {
+    "bindings": [{ "name": "CHATS", "class_name": "ChatStore" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChatStore"] }],
+  // Секрет BOT_TOKEN здесь НЕ указан: он добавляется в dash.cloudflare.com
+  "observability": { "enabled": true }
+}
