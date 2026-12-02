@@ -285,9 +285,10 @@ function pickRandom<T>(list: T[], emptyMessage: string): T {
   return item;
 }
 
-function formatTemp(n: number): string {
-  const r = Math.round(n);
-  return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(r)} °C`;
+function formatTemp(n: number, units: Units = "celsius"): string {
+  const value = units === "fahrenheit" ? (n * 9) / 5 + 32 : n;
+  const r = Math.round(value);
+  return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(r)} ${units === "fahrenheit" ? "°F" : "°C"}`;
 }
 
 function ageInMonths(birthISO: string, todayISO: string): number {
@@ -474,10 +475,20 @@ async function sendWelcome(chatId: number, name: string): Promise<void> {
   });
 }
 
-function setAge(chatId: number, months: number): Promise<void> {
+async function setAge(chatId: number, months: number): Promise<void> {
   getState(chatId).months = months;
+  // Возраст, указанный вручную, важнее даты рождения: убираем её, иначе она перезапишет число при следующем сообщении
+  let note = "";
+  try {
+    if ((await loadSettings(chatId)).birthDate) {
+      await saveSettings(chatId, { birthDate: undefined });
+      note = " Дату рождения убрал: возраст теперь указан вручную.";
+    }
+  } catch (error) {
+    console.error("Не удалось убрать дату рождения:", errorText(error));
+  }
   const hint = months < 12 ? "Покажу занятия для самых маленьких." : "Жми «🎯 Занятие» или «📋 План на сегодня».";
-  return send(chatId, `Запомнил: ${months} мес. ${hint}`, { reply_markup: MENU });
+  return send(chatId, `Запомнил: ${months} мес. ${hint}${note}`, { reply_markup: MENU });
 }
 
 // [2] Цепочка .then → .then → .catch → .finally («матрёшка»: внутри первого .then ещё один Promise)
@@ -517,14 +528,30 @@ async function sendQuickIdea(chatId: number, place: QuickPlace): Promise<void> {
   }
 }
 
-// ===== Город чата: хранится в Workers KV (привязка CITY_KV) =====
-// Ключ — id чата, значение — JSON вида {"city":"Астана"}
+// ===== Настройки чата: хранятся в Workers KV (привязка CITY_KV) =====
+// Ключ — id чата, значение — один JSON, например {"city":"Астана","country":"KZ","babyName":"Амир"}
 
-// Форма того, что лежит в KV для одного чата: пока только город; export, чтобы тип можно было взять в других файлах
+// Единицы температуры: только эти два слова считаются правильными
+export type Units = "celsius" | "fahrenheit";
+
+// Полная форма настроек одного чата; export, чтобы тип можно было взять в других файлах
 export interface ChatSettings {
-  // Название города, например «Астана»
+  // Название города, например «Астана» (для погоды обязательно)
   city: string;
+  // Код страны из двух букв, например «KZ»; помогает геокодеру не путать одинаковые названия городов
+  country?: string;
+  // Имя малыша, чтобы бот обращался по имени
+  babyName?: string;
+  // В каких градусах показывать температуру; если не задано, то в Цельсиях
+  units?: Units;
+  // Дата рождения малыша в формате 2025-03-14; по ней возраст растёт сам
+  birthDate?: string;
+  // Когда настройки меняли в последний раз (время в формате ISO)
+  updatedAt?: string;
 }
+
+// Сохранённые настройки: все поля необязательные, потому что человек может задать, например, имя раньше города
+type SavedSettings = Partial<ChatSettings>;
 
 // Форма ответа геокодера: список найденных городов; ? значит, что списка может не быть, если ничего не нашлось
 interface GeocodingResponse {
@@ -532,10 +559,12 @@ interface GeocodingResponse {
   results?: { name: string; latitude: number; longitude: number }[];
 }
 
-// Название города -> координаты (геокодер Open-Meteo). null, если такого города нет
-async function findCity(name: string): Promise<Point | null> {
+// Название города -> координаты (геокодер Open-Meteo). null, если такого города нет; страна (если известна) сужает поиск
+async function findCity(name: string, country?: string): Promise<Point | null> {
+  // Если страна задана, добавляем в адрес фильтр по ней, иначе ничего не добавляем
+  const countryFilter = country ? `&countryCode=${encodeURIComponent(country)}` : "";
   // Адрес запроса к геокодеру; encodeURIComponent переделывает русские буквы и пробелы так, чтобы они поместились в адрес; count=1 — нужен один лучший вариант
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ru&format=json`;
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ru&format=json${countryFilter}`;
   // Идём по адресу и получаем ответ уже в виде объекта
   const data = await getJson<GeocodingResponse>(url);
   // Берём первый найденный город; ?. не даст упасть, если списка нет
@@ -544,7 +573,7 @@ async function findCity(name: string): Promise<Point | null> {
   return first ? { name: first.name, latitude: first.latitude, longitude: first.longitude } : null;
 }
 
-// Достаёт из памяти бота хранилище KV с городами
+// Достаёт из памяти бота хранилище KV с настройками
 function cityStore(): KVNamespace {
   // Если хранилище не передали из index.ts (configure не вызвали)
   if (!cityKv) {
@@ -555,43 +584,38 @@ function cityStore(): KVNamespace {
   return cityKv;
 }
 
-// /city Астана — проверяем, что город существует, и запоминаем его для этого чата
-async function setCity(chatId: number, rawName: string): Promise<void> {
-  // Убираем пробелы по краям и обрезаем до 100 символов, чтобы в хранилище не попал огромный текст
-  const name = rawName.trim().slice(0, 100);
-  // Если после /city ничего не написали
-  if (!name) {
-    // подсказываем, как писать правильно, и выходим
-    return send(chatId, "Напиши город после команды, например: /city Астана");
+// Чистит текст: убирает пробелы по краям, обрезает по длине; если это не текст или пусто, возвращает undefined («ничего нет»)
+function cleanText(value: unknown, max: number): string | undefined {
+  // Если пришёл не текст
+  if (typeof value !== "string") {
+    // то значения нет
+    return undefined;
   }
-  // try нужен, чтобы поймать ошибку, если геокодер или KV не ответят
-  try {
-    // Спрашиваем геокодер, есть ли такой город
-    const point = await findCity(name);
-    // Если такого города нет
-    if (!point) {
-      // говорим об этом и ничего не сохраняем
-      return send(chatId, `Не нашёл город «${name}» 🤔 Проверь название и попробуй ещё раз.`);
-    }
-    // Собираем то, что запомним: объект с одним полем city; название берём из геокодера, чтобы «астана» стала «Астана»
-    const settings: ChatSettings = { city: point.name };
-    // ЗАПИСЬ В KV: ключ — id чата (KV принимает только текст, поэтому String), значение — объект, превращённый в строку {"city":"Астана"}; await ждёт, пока запись сохранится
-    await cityStore().put(String(chatId), JSON.stringify(settings));
-    // Сообщаем человеку, что город запомнили
-    await send(chatId, `📍 Запомнил город: ${point.name}. Теперь «🌤 Можно гулять?» смотрит погоду там.`);
-  // Если что-то пошло не так
-  } catch (error) {
-    // пишем человеку об ошибке, а не молчим
-    await send(chatId, `😕 Не получилось сохранить город: ${errorText(error)}`);
-  }
+  // Убираем пробелы по краям и обрезаем до нужной длины
+  const text = value.trim().slice(0, max);
+  // Пустая строка тоже значит «ничего нет»
+  return text === "" ? undefined : text;
 }
 
-// Превращает текст из KV в ChatSettings. Если там не JSON или нет нормального поля city, возвращает null (а не падает)
-function parseSettings(raw: string | null): ChatSettings | null {
+// Проверяет, что строка — настоящая дата вида 2025-03-14 (а не 2025-02-31)
+function isRealDate(value: string): boolean {
+  // Сначала проверяем форму: четыре цифры, две, две
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    // не похоже на дату
+    return false;
+  }
+  // Пробуем создать дату; Z — значит время по Гринвичу, чтобы часовой пояс не сдвигал день
+  const date = new Date(`${value}T00:00:00Z`);
+  // Дата настоящая, если она создалась и после обратного превращения в текст получилась та же строка
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+// Превращает текст из KV в настройки. Каждое поле проверяется отдельно: неправильные поля просто выбрасываются, бот не падает
+function parseSettings(raw: string | null): SavedSettings {
   // Записи в KV вообще нет
   if (raw === null) {
-    // значит, города нет
-    return null;
+    // значит, настроек нет
+    return {};
   }
   // Значение, которое получится после JSON.parse; тип unknown — «неизвестно что», пока сами не проверим
   let data: unknown;
@@ -601,45 +625,289 @@ function parseSettings(raw: string | null): ChatSettings | null {
     data = JSON.parse(raw);
   // Если это не JSON
   } catch {
-    // считаем, что города нет
-    return null;
+    // считаем, что настроек нет
+    return {};
   }
   // Нужен именно объект: не null, не число, не строка
   if (typeof data !== "object" || data === null) {
-    // иначе города нет
-    return null;
+    // иначе настроек нет
+    return {};
   }
-  // Достаём поле city; as говорит TypeScript «поверь, это объект с возможным полем city», а дальше мы всё равно проверяем
-  const city = (data as { city?: unknown }).city;
-  // city должно быть строкой, и не пустой (пробелы не считаем)
-  if (typeof city !== "string" || city.trim() === "") {
-    // иначе города нет
-    return null;
+  // Смотрим на объект как на «набор полей неизвестного типа»; дальше каждое поле проверяем сами
+  const fields = data as Record<string, unknown>;
+  // Сюда складываем только те поля, которые прошли проверку
+  const result: SavedSettings = {};
+  // Город: непустой текст
+  const city = cleanText(fields.city, 100);
+  // Если город в порядке, запоминаем его
+  if (city) result.city = city;
+  // Страна: текст, приведённый к заглавным буквам
+  const country = cleanText(fields.country, 10)?.toUpperCase();
+  // Подходит только код из двух латинских букв
+  if (country && /^[A-Z]{2}$/.test(country)) result.country = country;
+  // Имя малыша: непустой текст до 50 символов
+  const babyName = cleanText(fields.babyName, 50);
+  // Если имя в порядке, запоминаем его
+  if (babyName) result.babyName = babyName;
+  // Градусы: подходит только одно из двух разрешённых слов
+  if (fields.units === "celsius" || fields.units === "fahrenheit") result.units = fields.units;
+  // Дата рождения: подходит только настоящая дата вида 2025-03-14
+  if (typeof fields.birthDate === "string" && isRealDate(fields.birthDate)) result.birthDate = fields.birthDate;
+  // Время последнего изменения: любой непустой текст
+  const updatedAt = cleanText(fields.updatedAt, 40);
+  // Если оно есть, запоминаем
+  if (updatedAt) result.updatedAt = updatedAt;
+  // Отдаём только проверенные поля
+  return result;
+}
+
+// ЧТЕНИЕ ИЗ KV: достаём запись по ключу — id чата, как обычный текст (если записи нет, придёт null); в объект превращаем сами в parseSettings
+async function loadSettings(chatId: number): Promise<SavedSettings> {
+  // Читаем и сразу разбираем
+  return parseSettings(await cityStore().get(String(chatId)));
+}
+
+// ЗАПИСЬ В KV: берём старые настройки, накладываем новые поля и отмечаем время; так одна настройка не стирает остальные
+async function saveSettings(chatId: number, patch: SavedSettings): Promise<SavedSettings> {
+  // Склеиваем: сначала старое, поверх новое, и свежее время изменения
+  const merged: SavedSettings = { ...(await loadSettings(chatId)), ...patch, updatedAt: new Date().toISOString() };
+  // Кладём в KV: ключ — id чата (KV принимает только текст, поэтому String), значение — объект, превращённый в строку JSON
+  await cityStore().put(String(chatId), JSON.stringify(merged));
+  // Возвращаем результат, чтобы вызвавший мог им воспользоваться
+  return merged;
+}
+
+// Дата 2025-03-14 -> «14.03.2025» для показа человеку
+function formatDate(iso: string): string {
+  // Режем строку на год, месяц, день
+  const [year, month, day] = iso.split("-");
+  // Собираем в привычном порядке: день.месяц.год
+  return `${day}.${month}.${year}`;
+}
+
+// Разбирает дату, которую написал человек: 2025-03-14 или 14.03.2025; если не похоже, возвращает null
+function parseBirthDate(text: string): string | null {
+  // Убираем пробелы по краям
+  const value = text.trim();
+  // Если уже написано как 2025-03-14, берём как есть (если дата настоящая)
+  if (isRealDate(value)) {
+    // подходит
+    return value;
   }
-  // Всё в порядке: возвращаем настройки с очищенным от пробелов городом
-  return { city: city.trim() };
+  // Пробуем форму 14.03.2025: день, месяц, год
+  const dotted = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(value);
+  // Если форма подошла
+  if (dotted) {
+    // переставляем в 2025-03-14 и проверяем, что дата настоящая
+    const iso = `${dotted[3]}-${dotted[2]}-${dotted[1]}`;
+    // Возвращаем, если настоящая, иначе null
+    return isRealDate(iso) ? iso : null;
+  }
+  // Ни одна форма не подошла
+  return null;
+}
+
+// Слова, которые бот считает командами настроек
+const SETTINGS_COMMANDS = new Set(["city", "country", "name", "birth", "units", "settings"]);
+
+// /city Астана — проверяем, что город существует (в нужной стране), и запоминаем его
+async function setCity(chatId: number, arg: string): Promise<void> {
+  // Убираем пробелы по краям и обрезаем до 100 символов, чтобы в хранилище не попал огромный текст
+  const name = arg.trim().slice(0, 100);
+  // Если после /city ничего не написали
+  if (!name) {
+    // подсказываем, как писать правильно, и выходим
+    return send(chatId, "Напиши город после команды, например: /city Астана");
+  }
+  // Достаём настройки, чтобы знать страну
+  const settings = await loadSettings(chatId);
+  // Спрашиваем геокодер, есть ли такой город
+  const point = await findCity(name, settings.country);
+  // Если такого города нет
+  if (!point) {
+    // говорим об этом и ничего не сохраняем
+    return send(chatId, `Не нашёл город «${name}» 🤔 Проверь название и попробуй ещё раз.`);
+  }
+  // Сохраняем название из геокодера, чтобы «астана» стала «Астана»
+  await saveSettings(chatId, { city: point.name });
+  // Сообщаем человеку, что город запомнили
+  await send(chatId, `📍 Запомнил город: ${point.name}. Теперь «🌤 Можно гулять?» смотрит погоду там.`);
+}
+
+// /country KZ — запоминаем страну (код из двух букв)
+async function setCountry(chatId: number, arg: string): Promise<void> {
+  // Приводим к заглавным буквам без пробелов
+  const code = arg.trim().toUpperCase();
+  // Подходит только код из двух латинских букв
+  if (!/^[A-Z]{2}$/.test(code)) {
+    // иначе подсказываем формат
+    return send(chatId, "Напиши код страны из двух букв, например: /country KZ");
+  }
+  // Сохраняем страну
+  await saveSettings(chatId, { country: code });
+  // Сообщаем человеку
+  await send(chatId, `🌍 Запомнил страну: ${code}. Города теперь ищу в ней.`);
+}
+
+// /name Амир — запоминаем имя малыша
+async function setBabyName(chatId: number, arg: string): Promise<void> {
+  // Чистим имя: пробелы по краям, не длиннее 50 символов
+  const name = cleanText(arg, 50);
+  // Если имени нет
+  if (!name) {
+    // подсказываем, как писать
+    return send(chatId, "Напиши имя малыша после команды, например: /name Амир");
+  }
+  // Сохраняем имя
+  await saveSettings(chatId, { babyName: name });
+  // Сообщаем человеку
+  await send(chatId, `👶 Запомнил имя малыша: ${name}.`);
+}
+
+// /birth 14.03.2025 — запоминаем дату рождения; по ней возраст растёт сам
+async function setBirthDate(chatId: number, arg: string): Promise<void> {
+  // Разбираем дату, которую написал человек
+  const iso = parseBirthDate(arg);
+  // Если не получилось разобрать
+  if (!iso) {
+    // подсказываем формат
+    return send(chatId, "Напиши дату рождения малыша, например: /birth 14.03.2025");
+  }
+  // Считаем возраст в месяцах на сегодня
+  const months = ageInMonths(iso, todayISO());
+  // Дата в будущем (текст «2026-12-02» больше «2026-12-01» при сравнении строк)
+  if (iso > todayISO()) {
+    // такого быть не может
+    return send(chatId, "Эта дата ещё не наступила 🙂 Проверь, пожалуйста.");
+  }
+  // Бот рассчитан на малышей до 36 месяцев
+  if (months > 36) {
+    // сообщаем про границу
+    return send(chatId, "Балапан рассчитан на малышей от 0 до 36 месяцев 🐣");
+  }
+  // Сохраняем дату рождения
+  await saveSettings(chatId, { birthDate: iso });
+  // Обновляем возраст в состоянии чата сразу, не дожидаясь следующего сообщения
+  getState(chatId).months = months;
+  // Сообщаем человеку
+  await send(chatId, `🎂 Запомнил дату рождения: ${formatDate(iso)}. Сейчас малышу ${months} мес., дальше возраст будет расти сам.`);
+}
+
+// /units celsius или /units fahrenheit — в каких градусах показывать температуру
+async function setUnits(chatId: number, arg: string): Promise<void> {
+  // Приводим к маленьким буквам без пробелов
+  const value = arg.trim().toLowerCase();
+  // Цельсий: подходят несколько написаний
+  if (["c", "celsius", "цельсий", "°c"].includes(value)) {
+    // сохраняем Цельсий
+    await saveSettings(chatId, { units: "celsius" });
+    // сообщаем человеку
+    return send(chatId, "🌡 Буду показывать температуру в градусах Цельсия (°C).");
+  }
+  // Фаренгейт: подходят несколько написаний
+  if (["f", "fahrenheit", "фаренгейт", "°f"].includes(value)) {
+    // сохраняем Фаренгейт
+    await saveSettings(chatId, { units: "fahrenheit" });
+    // сообщаем человеку
+    return send(chatId, "🌡 Буду показывать температуру в градусах Фаренгейта (°F).");
+  }
+  // Ничего не подошло: подсказываем, как писать
+  return send(chatId, "Напиши /units celsius или /units fahrenheit");
+}
+
+// /settings — показываем всё, что бот помнит про этот чат
+async function showSettings(chatId: number): Promise<void> {
+  // Достаём настройки
+  const s = await loadSettings(chatId);
+  // Возраст по дате рождения (если дата есть)
+  const age = s.birthDate ? ` (${ageInMonths(s.birthDate, todayISO())} мес.)` : "";
+  // Собираем строки; если поля нет, показываем, какой командой его задать
+  const lines = [
+    "⚙️ Настройки чата",
+    `📍 Город: ${s.city ?? "не задан — /city Астана"}`,
+    `🌍 Страна: ${s.country ?? "не задана — /country KZ"}`,
+    `👶 Малыш: ${s.babyName ?? "не задано — /name Амир"}`,
+    `🎂 Дата рождения: ${s.birthDate ? formatDate(s.birthDate) + age : "не задана — /birth 14.03.2025"}`,
+    `🌡 Градусы: ${s.units === "fahrenheit" ? "Фаренгейт (°F)" : "Цельсий (°C)"}`,
+    `🕒 Обновлено: ${s.updatedAt ? s.updatedAt.slice(0, 16).replace("T", " ") + " UTC" : "ещё не менялось"}`,
+  ];
+  // Отправляем одним сообщением
+  await send(chatId, lines.join("\n"));
+}
+
+// Выбирает, какую команду настроек выполнить; любая ошибка превращается в понятное сообщение, а не в падение
+async function handleSettingsCommand(chatId: number, command: string, arg: string): Promise<void> {
+  // try нужен, чтобы поймать ошибки хранилища и геокодера
+  try {
+    // По названию команды выбираем действие
+    switch (command) {
+      // /city
+      case "city":
+        // запоминаем город
+        return await setCity(chatId, arg);
+      // /country
+      case "country":
+        // запоминаем страну
+        return await setCountry(chatId, arg);
+      // /name
+      case "name":
+        // запоминаем имя малыша
+        return await setBabyName(chatId, arg);
+      // /birth
+      case "birth":
+        // запоминаем дату рождения
+        return await setBirthDate(chatId, arg);
+      // /units
+      case "units":
+        // запоминаем градусы
+        return await setUnits(chatId, arg);
+      // /settings
+      case "settings":
+        // показываем всё сохранённое
+        return await showSettings(chatId);
+    }
+  // Если что-то пошло не так
+  } catch (error) {
+    // пишем человеку об ошибке, а не молчим
+    await send(chatId, `😕 Не получилось выполнить команду: ${errorText(error)}`);
+  }
+}
+
+// Если у чата есть дата рождения, пересчитываем возраст по ней; так малыш «взрослеет» сам
+async function syncAgeFromBirthDate(chatId: number): Promise<void> {
+  // try нужен, чтобы сбой хранилища не мешал боту отвечать
+  try {
+    // Достаём дату рождения из настроек
+    const { birthDate } = await loadSettings(chatId);
+    // Если она есть, записываем свежий возраст в состояние чата
+    if (birthDate) getState(chatId).months = ageInMonths(birthDate, todayISO());
+  // Если что-то пошло не так
+  } catch (error) {
+    // пишем в логи (их видно в Observability) и идём дальше
+    console.error("Возраст по дате рождения не обновился:", errorText(error));
+  }
 }
 
 // Погода для города, который чат сохранил командой /city
 async function sendWalkForSavedCity(chatId: number): Promise<void> {
   // try нужен, чтобы поймать ошибки хранилища и геокодера
   try {
-    // ЧТЕНИЕ ИЗ KV: достаём запись по ключу — id чата, как обычный текст (если записи нет, придёт null); в объект превращаем сами в parseSettings
-    const settings = parseSettings(await cityStore().get(String(chatId)));
-    // Если записи нет, она сломана или город пустой
-    if (!settings) {
+    // Достаём настройки чата из KV
+    const settings = await loadSettings(chatId);
+    // Если города нет (записи нет, она сломана или город пустой)
+    if (!settings.city) {
       // просим задать город (текст ответа задан в задании)
       return send(chatId, "Напиши /city и свой город");
     }
-    // В KV лежит только название, а погоде нужны координаты: снова спрашиваем геокодер
-    const point = await findCity(settings.city);
+    // В KV лежит только название, а погоде нужны координаты: спрашиваем геокодер (с учётом страны)
+    const point = await findCity(settings.city, settings.country);
     // Редкий случай: город был сохранён, но геокодер его больше не находит
     if (!point) {
       // просим задать город заново
       return send(chatId, `Не нашёл город «${settings.city}» 🤔 Задай его заново: /city и название.`);
     }
-    // Дальше работает готовая функция погоды, но уже для города этого чата
-    return sendWalkAdvice(chatId, point);
+    // Дальше работает готовая функция погоды, но уже для города этого чата и с его настройками
+    return sendWalkAdvice(chatId, point, settings);
   // Если что-то пошло не так
   } catch (error) {
     // пишем человеку об ошибке
@@ -648,18 +916,23 @@ async function sendWalkForSavedCity(chatId: number): Promise<void> {
 }
 
 // [3] async/await: можно ли гулять (правила приложения)
-async function sendWalkAdvice(chatId: number, point: Point): Promise<void> {
+async function sendWalkAdvice(chatId: number, point: Point, saved?: SavedSettings): Promise<void> {
   await typing(chatId);
   try {
+    // Настройки чата (градусы, имя малыша): если их не передали, читаем из KV; сбой KV не мешает показать погоду
+    const prefs = saved ?? (await loadSettings(chatId).catch((): SavedSettings => ({})));
+    const units = prefs.units ?? "celsius";
     const w = await getDayWeather(point);
     const sky = WEATHER_TEXT[w.code] ?? `код погоды ${w.code}`;
-    const head = `🌤 ${point.name}: сейчас ${formatTemp(w.now)}, ${sky}; днём от ${formatTemp(w.min)} до ${formatTemp(w.max)}.`;
+    const head = `🌤 ${point.name}: сейчас ${formatTemp(w.now, units)}, ${sky}; днём от ${formatTemp(w.min, units)} до ${formatTemp(w.max, units)}.`;
     const reason = weatherReason(w);
     if (!reason) {
-      await send(chatId, `${head}\n\n✅ Можно гулять! Одевайтесь по погоде 🧣`);
+      const good = prefs.babyName ? `${prefs.babyName}, можно гулять!` : "Можно гулять!";
+      await send(chatId, `${head}\n\n✅ ${good} Одевайтесь по погоде 🧣`);
       return;
     }
-    await send(chatId, `${head}\n\n🏠 Сегодня ${REASON_RU[reason]} — прогулку лучше заменить активной игрой дома.`);
+    const today = prefs.babyName ? `${prefs.babyName}, сегодня` : "Сегодня";
+    await send(chatId, `${head}\n\n🏠 ${today} ${REASON_RU[reason]} — прогулку лучше заменить активной игрой дома.`);
     const lib = await getLibrary();
     const homeGame = findActivity(lib, HOME_GAME_ID);
     if (homeGame) {
@@ -874,9 +1147,10 @@ async function handleMessage(message: TgMessage): Promise<void> {
   }
 
   const text = message.text ?? "";
-  const cityCommand = /^\/city(?:@\w+)?(?:\s+([\s\S]+))?$/.exec(text.trim());
-  if (cityCommand) {
-    return setCity(chatId, cityCommand[1] ?? "");
+  const command = /^\/(\w+)(?:@\w+)?(?:\s+([\s\S]+))?$/.exec(text.trim());
+  const commandName = command?.[1]?.toLowerCase() ?? "";
+  if (command && SETTINGS_COMMANDS.has(commandName)) {
+    return handleSettingsCommand(chatId, commandName, command[2] ?? "");
   }
   switch (text) {
     case "/start":
@@ -963,6 +1237,7 @@ export async function handleUpdate(update: TgUpdate): Promise<void> {
     return;
   }
   await loadState(chatId);
+  await syncAgeFromBirthDate(chatId);
   try {
     if (update.message) {
       await handleMessage(update.message);
