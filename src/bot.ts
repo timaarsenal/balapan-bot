@@ -586,14 +586,48 @@ async function setCity(chatId: number, rawName: string): Promise<void> {
   }
 }
 
+// Превращает текст из KV в ChatSettings. Если там не JSON или нет нормального поля city, возвращает null (а не падает)
+function parseSettings(raw: string | null): ChatSettings | null {
+  // Записи в KV вообще нет
+  if (raw === null) {
+    // значит, города нет
+    return null;
+  }
+  // Значение, которое получится после JSON.parse; тип unknown — «неизвестно что», пока сами не проверим
+  let data: unknown;
+  // try нужен, потому что JSON.parse бросает ошибку на тексте, который не является JSON
+  try {
+    // Пробуем превратить текст в объект
+    data = JSON.parse(raw);
+  // Если это не JSON
+  } catch {
+    // считаем, что города нет
+    return null;
+  }
+  // Нужен именно объект: не null, не число, не строка
+  if (typeof data !== "object" || data === null) {
+    // иначе города нет
+    return null;
+  }
+  // Достаём поле city; as говорит TypeScript «поверь, это объект с возможным полем city», а дальше мы всё равно проверяем
+  const city = (data as { city?: unknown }).city;
+  // city должно быть строкой, и не пустой (пробелы не считаем)
+  if (typeof city !== "string" || city.trim() === "") {
+    // иначе города нет
+    return null;
+  }
+  // Всё в порядке: возвращаем настройки с очищенным от пробелов городом
+  return { city: city.trim() };
+}
+
 // Погода для города, который чат сохранил командой /city
 async function sendWalkForSavedCity(chatId: number): Promise<void> {
   // try нужен, чтобы поймать ошибки хранилища и геокодера
   try {
-    // ЧТЕНИЕ ИЗ KV: достаём запись по ключу — id чата; "json" просит сразу превратить строку обратно в объект; если записи нет, придёт null
-    const settings = await cityStore().get<ChatSettings>(String(chatId), "json");
-    // Если записи нет или город пустой
-    if (!settings?.city) {
+    // ЧТЕНИЕ ИЗ KV: достаём запись по ключу — id чата, как обычный текст (если записи нет, придёт null); в объект превращаем сами в parseSettings
+    const settings = parseSettings(await cityStore().get(String(chatId)));
+    // Если записи нет, она сломана или город пустой
+    if (!settings) {
       // просим задать город (текст ответа задан в задании)
       return send(chatId, "Напиши /city и свой город");
     }
