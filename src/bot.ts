@@ -520,61 +520,95 @@ async function sendQuickIdea(chatId: number, place: QuickPlace): Promise<void> {
 // ===== Город чата: хранится в Workers KV (привязка CITY_KV) =====
 // Ключ — id чата, значение — JSON вида {"city":"Астана"}
 
+// Форма того, что лежит в KV для одного чата: пока только город; export, чтобы тип можно было взять в других файлах
 export interface ChatSettings {
+  // Название города, например «Астана»
   city: string;
 }
 
+// Форма ответа геокодера: список найденных городов; ? значит, что списка может не быть, если ничего не нашлось
 interface GeocodingResponse {
+  // У каждого найденного места есть название и координаты
   results?: { name: string; latitude: number; longitude: number }[];
 }
 
 // Название города -> координаты (геокодер Open-Meteo). null, если такого города нет
 async function findCity(name: string): Promise<Point | null> {
+  // Адрес запроса к геокодеру; encodeURIComponent переделывает русские буквы и пробелы так, чтобы они поместились в адрес; count=1 — нужен один лучший вариант
   const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ru&format=json`;
+  // Идём по адресу и получаем ответ уже в виде объекта
   const data = await getJson<GeocodingResponse>(url);
+  // Берём первый найденный город; ?. не даст упасть, если списка нет
   const first = data.results?.[0];
+  // Если город нашёлся, возвращаем его название и координаты, иначе null («ничего не нашли»)
   return first ? { name: first.name, latitude: first.latitude, longitude: first.longitude } : null;
 }
 
+// Достаёт из памяти бота хранилище KV с городами
 function cityStore(): KVNamespace {
+  // Если хранилище не передали из index.ts (configure не вызвали)
   if (!cityKv) {
+    // то работать дальше нельзя: бросаем понятную ошибку
     throw new Error("Хранилище городов (CITY_KV) не подключено");
   }
+  // Всё в порядке: отдаём хранилище
   return cityKv;
 }
 
 // /city Астана — проверяем, что город существует, и запоминаем его для этого чата
 async function setCity(chatId: number, rawName: string): Promise<void> {
+  // Убираем пробелы по краям и обрезаем до 100 символов, чтобы в хранилище не попал огромный текст
   const name = rawName.trim().slice(0, 100);
+  // Если после /city ничего не написали
   if (!name) {
+    // подсказываем, как писать правильно, и выходим
     return send(chatId, "Напиши город после команды, например: /city Астана");
   }
+  // try нужен, чтобы поймать ошибку, если геокодер или KV не ответят
   try {
+    // Спрашиваем геокодер, есть ли такой город
     const point = await findCity(name);
+    // Если такого города нет
     if (!point) {
+      // говорим об этом и ничего не сохраняем
       return send(chatId, `Не нашёл город «${name}» 🤔 Проверь название и попробуй ещё раз.`);
     }
+    // Собираем то, что запомним: объект с одним полем city; название берём из геокодера, чтобы «астана» стала «Астана»
     const settings: ChatSettings = { city: point.name };
+    // ЗАПИСЬ В KV: ключ — id чата (KV принимает только текст, поэтому String), значение — объект, превращённый в строку {"city":"Астана"}; await ждёт, пока запись сохранится
     await cityStore().put(String(chatId), JSON.stringify(settings));
+    // Сообщаем человеку, что город запомнили
     await send(chatId, `📍 Запомнил город: ${point.name}. Теперь «🌤 Можно гулять?» смотрит погоду там.`);
+  // Если что-то пошло не так
   } catch (error) {
+    // пишем человеку об ошибке, а не молчим
     await send(chatId, `😕 Не получилось сохранить город: ${errorText(error)}`);
   }
 }
 
 // Погода для города, который чат сохранил командой /city
 async function sendWalkForSavedCity(chatId: number): Promise<void> {
+  // try нужен, чтобы поймать ошибки хранилища и геокодера
   try {
+    // ЧТЕНИЕ ИЗ KV: достаём запись по ключу — id чата; "json" просит сразу превратить строку обратно в объект; если записи нет, придёт null
     const settings = await cityStore().get<ChatSettings>(String(chatId), "json");
+    // Если записи нет или город пустой
     if (!settings?.city) {
+      // просим задать город (текст ответа задан в задании)
       return send(chatId, "Напиши /city и свой город");
     }
+    // В KV лежит только название, а погоде нужны координаты: снова спрашиваем геокодер
     const point = await findCity(settings.city);
+    // Редкий случай: город был сохранён, но геокодер его больше не находит
     if (!point) {
+      // просим задать город заново
       return send(chatId, `Не нашёл город «${settings.city}» 🤔 Задай его заново: /city и название.`);
     }
+    // Дальше работает готовая функция погоды, но уже для города этого чата
     return sendWalkAdvice(chatId, point);
+  // Если что-то пошло не так
   } catch (error) {
+    // пишем человеку об ошибке
     await send(chatId, `😕 Не получилось определить город: ${errorText(error)}`);
   }
 }
