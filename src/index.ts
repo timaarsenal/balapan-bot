@@ -153,8 +153,8 @@ export default {
 
     // Читаем тело запроса: это update, то есть что именно сделал пользователь (написал, нажал кнопку)
     const update = await request.json<TgUpdate>();
-    // Передаём боту токен и хранилище чатов (Durable Object)
-    configure(token, env.CHATS);
+    // Передаём боту токен, хранилище чатов (Durable Object) и хранилище городов (KV)
+    configure(token, env.CHATS, env.CITY_KV);
     // Просим Cloudflare доделать работу уже после того, как мы ответили Telegram
     ctx.waitUntil(
       // Обрабатываем сообщение; .catch ловит ошибку, чтобы Worker не упал

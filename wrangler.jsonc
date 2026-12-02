@@ -10,6 +10,8 @@
     "bindings": [{ "name": "CHATS", "class_name": "ChatStore" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ChatStore"] }],
+  // Память бота о городе: ключ — id чата, значение — {"city":"Астана"}
+  "kv_namespaces": [{ "binding": "CITY_KV", "id": "c4dbb97e0a3c43b0b891b2c98246f347" }],
   // Секрет BOT_TOKEN здесь НЕ указан: он добавляется в dash.cloudflare.com
   "observability": { "enabled": true }
 }

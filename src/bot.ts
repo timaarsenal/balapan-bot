@@ -214,10 +214,12 @@ const MENU = {
 
 let botToken = "";
 let chatStores: DurableObjectNamespace<ChatStore> | null = null;
+let cityKv: KVNamespace | null = null;
 
-export function configure(token: string, stores: DurableObjectNamespace<ChatStore>): void {
+export function configure(token: string, stores: DurableObjectNamespace<ChatStore>, kv: KVNamespace): void {
   botToken = token;
   chatStores = stores;
+  cityKv = kv;
 }
 
 function store(chatId: number): DurableObjectStub<ChatStore> {
@@ -515,6 +517,68 @@ async function sendQuickIdea(chatId: number, place: QuickPlace): Promise<void> {
   }
 }
 
+// ===== Город чата: хранится в Workers KV (привязка CITY_KV) =====
+// Ключ — id чата, значение — JSON вида {"city":"Астана"}
+
+export interface ChatSettings {
+  city: string;
+}
+
+interface GeocodingResponse {
+  results?: { name: string; latitude: number; longitude: number }[];
+}
+
+// Название города -> координаты (геокодер Open-Meteo). null, если такого города нет
+async function findCity(name: string): Promise<Point | null> {
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=1&language=ru&format=json`;
+  const data = await getJson<GeocodingResponse>(url);
+  const first = data.results?.[0];
+  return first ? { name: first.name, latitude: first.latitude, longitude: first.longitude } : null;
+}
+
+function cityStore(): KVNamespace {
+  if (!cityKv) {
+    throw new Error("Хранилище городов (CITY_KV) не подключено");
+  }
+  return cityKv;
+}
+
+// /city Астана — проверяем, что город существует, и запоминаем его для этого чата
+async function setCity(chatId: number, rawName: string): Promise<void> {
+  const name = rawName.trim().slice(0, 100);
+  if (!name) {
+    return send(chatId, "Напиши город после команды, например: /city Астана");
+  }
+  try {
+    const point = await findCity(name);
+    if (!point) {
+      return send(chatId, `Не нашёл город «${name}» 🤔 Проверь название и попробуй ещё раз.`);
+    }
+    const settings: ChatSettings = { city: point.name };
+    await cityStore().put(String(chatId), JSON.stringify(settings));
+    await send(chatId, `📍 Запомнил город: ${point.name}. Теперь «🌤 Можно гулять?» смотрит погоду там.`);
+  } catch (error) {
+    await send(chatId, `😕 Не получилось сохранить город: ${errorText(error)}`);
+  }
+}
+
+// Погода для города, который чат сохранил командой /city
+async function sendWalkForSavedCity(chatId: number): Promise<void> {
+  try {
+    const settings = await cityStore().get<ChatSettings>(String(chatId), "json");
+    if (!settings?.city) {
+      return send(chatId, "Напиши /city и свой город");
+    }
+    const point = await findCity(settings.city);
+    if (!point) {
+      return send(chatId, `Не нашёл город «${settings.city}» 🤔 Задай его заново: /city и название.`);
+    }
+    return sendWalkAdvice(chatId, point);
+  } catch (error) {
+    await send(chatId, `😕 Не получилось определить город: ${errorText(error)}`);
+  }
+}
+
 // [3] async/await: можно ли гулять (правила приложения)
 async function sendWalkAdvice(chatId: number, point: Point): Promise<void> {
   await typing(chatId);
@@ -742,6 +806,10 @@ async function handleMessage(message: TgMessage): Promise<void> {
   }
 
   const text = message.text ?? "";
+  const cityCommand = /^\/city(?:@\w+)?(?:\s+([\s\S]+))?$/.exec(text.trim());
+  if (cityCommand) {
+    return setCity(chatId, cityCommand[1] ?? "");
+  }
   switch (text) {
     case "/start":
       return sendWelcome(chatId, message.from?.first_name ?? "друг");
@@ -752,7 +820,7 @@ async function handleMessage(message: TgMessage): Promise<void> {
     case "📋 План на сегодня":
       return sendTodayPlan(chatId);
     case "🌤 Можно гулять?":
-      return sendWalkAdvice(chatId, ASTANA);
+      return sendWalkForSavedCity(chatId);
     case "🧩 Этапы развития":
       return startQuiz(chatId);
     case "📊 Прогресс":
@@ -773,7 +841,7 @@ async function handleMessage(message: TgMessage): Promise<void> {
   }
 
   if (/гуля|погод/i.test(text)) {
-    return sendWalkAdvice(chatId, ASTANA);
+    return sendWalkForSavedCity(chatId);
   }
   return send(chatId, "Не понял 🤔 Нажми кнопку в меню или напиши возраст малыша числом.", { reply_markup: MENU });
 }
